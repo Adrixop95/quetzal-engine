@@ -294,6 +294,19 @@ set_tests_properties(ai_unit PROPERTIES LABELS "unit")
 set_tests_properties(ai_skirmish PROPERTIES LABELS "smoke" TIMEOUT 180
   ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
 
+add_executable(test_soak tests/test_soak.cpp)
+target_link_libraries(test_soak PRIVATE aztec_engine_lib)
+target_compile_definitions(test_soak PRIVATE AZTEC_TEST_RULES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/data")
+aztec_warnings(test_soak)
+add_test(NAME soak_missions COMMAND test_soak --ticks 240)
+add_test(NAME soak_skirmish COMMAND test_ai --soak 3600)
+set_tests_properties(soak_missions soak_skirmish PROPERTIES LABELS "soak" TIMEOUT 180
+  ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+if(Python3_Interpreter_FOUND)
+  add_test(NAME soak_controls COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak.py)
+  set_tests_properties(soak_controls PROPERTIES LABELS "unit;soak" TIMEOUT 20)
+endif()
+
 # Full-state save continuation uses generated rules, scripts and river worlds only.
 add_executable(test_save_state tests/test_save_state.cpp)
 target_link_libraries(test_save_state PRIVATE aztec_engine_lib)

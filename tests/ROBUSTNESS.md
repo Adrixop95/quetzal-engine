@@ -30,16 +30,17 @@ cmake -S . -B build_sanitize -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 cmake --build build_sanitize --parallel 2
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
   UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-  ctest --test-dir build_sanitize -L unit --output-on-failure
+  ctest --test-dir build_sanitize -L 'unit|soak' --output-on-failure
 ```
 
 `AZTEC_SANITIZERS` instruments all independent libraries, tools and tests with
 ASan/UBSan and disables recovery, so sanitizer findings fail CTest. GCC and
 Clang are supported; other compilers fail configuration when the option is on.
 The default build remains unchanged. The dedicated Ubuntu CI job runs all
-synthetic `unit` tests, including the malformed-input corpus, without private
-inputs. Socket-process checks, game-data tests and the longer AI soak are
-outside that job's selection; they remain separate release requirements.
+synthetic `unit` and bounded `soak` tests, including the malformed-input corpus,
+without private inputs. Socket-process checks, game-data tests and the longer
+AI soak remain separate release requirements. See [the soak report](../docs/soak_report.md)
+for long-run collection and timing boundaries.
 
 The `fuzz` test has a 55-second CTest timeout. Internal loader budgets are
 centralized in `src/core/loader_limits.hpp`: 256 MiB per binary file or music

@@ -170,11 +170,14 @@ class GameSim : public Simulation {
   bool start_structure(World& w, int side, QueueItem& item);
   void initialize_gold(const World& w, Object& object);
   void initialize_repair(const World& w, Object& object, int clock = -1);
-  bool automatic_site(const World& w, int side, int type, int tx, int ty, int town) const;
+  bool automatic_site(const World& w, int side, int type, int tx, int ty, int town, const Object* hall = nullptr) const;
+  std::vector<PlacementCell> placement_cells_at_hall(const World& w, int side, int type, int tx, int ty,
+      int town, const QueueItem* reservation, const Object* hall) const;
   uint32_t next_rand() { return msvc_rand(random_); }
 
   std::shared_ptr<const RulesData> rules_;
   path::NavGrid nav_;
+  path::RouteCache route_cache_; // Derived queries only; excluded from simulation hashes and saves.
   std::unique_ptr<path::MoveSystem> mover_;
   Modifications modifications_, initial_modifications_;
   ScriptRunner script_;

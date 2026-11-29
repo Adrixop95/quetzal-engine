@@ -34,6 +34,16 @@ bool NavGrid::connected(int sx, int sy, int tx, int ty, MoveClass c, bool diagon
   return cache.labels[size_t(sy) * w_ + sx] == cache.labels[size_t(ty) * w_ + tx];
 }
 
+u64 NavGrid::passability_hash() const {
+  if (cached_passability_hash_ && passability_version_ == version_) return cached_passability_hash_;
+  u64 hash = 1469598103934665603ull;
+  auto mix = [&](u64 value) { hash = (hash ^ value) * 1099511628211ull; };
+  mix(w_); mix(h_);
+  for (size_t i = 0; i < terrain_.size(); ++i) mix(passability_cell(i));
+  passability_version_ = version_; cached_passability_hash_ = hash;
+  return hash;
+}
+
 u64 NavGrid::state_hash() const {
   if (cached_hash_ && hash_version_ == version_) return cached_hash_;
   u64 h = 1469598103934665603ull;
@@ -46,17 +56,28 @@ u64 NavGrid::state_hash() const {
 }
 
 void NavGrid::add_block(int x0, int y0, int bw, int bh, int delta) {
+  changed();
   for (int y = y0; y < y0 + bh; ++y)
     for (int x = x0; x < x0 + bw; ++x)
       if (in_bounds(x, y)) { u16& d = dyn_[(size_t)y * w_ + x]; d = (u16)((int)d + delta); }
-  ++version_;
 }
 
 bool NavGrid::near_wall(int x, int y, MoveClass c) const {
-  for (int dy = -1; dy <= 1; ++dy)
-    for (int dx = -1; dx <= 1; ++dx)
-      if ((dx || dy) && blocked(x + dx, y + dy, c)) return true;
-  return false;
+  auto evaluate = [&]() {
+    for (int dy = -1; dy <= 1; ++dy)
+      for (int dx = -1; dx <= 1; ++dx)
+        if ((dx || dy) && blocked(x + dx, y + dy, c)) return true;
+    return false;
+  };
+  if (!in_bounds(x, y) || size_t(c) >= walls_.size()) return evaluate();
+  auto& cache = walls_[size_t(c)];
+  if (cache.identity != query_identity_ || cache.version != version_) {
+    cache.cells.assign(terrain_.size(), 2);
+    cache.identity = query_identity_; cache.version = version_;
+  }
+  auto& cell = cache.cells[size_t(y) * w_ + x];
+  if (cell == 2) cell = u8(evaluate());
+  return cell != 0;
 }
 
 bool NavGrid::disc_hits(Vec2 p, i32 r, MoveClass c) const {

@@ -41,6 +41,8 @@ void GameSim::run_ai(World& w) {
     if (production_busy) needs_offers = false;
     int speed = state.phase == 3 && !production_busy ? 1 : ai::build_speed(w, *rules_, state, int(ti));
     const auto items = needs_offers ? menu(w, town.side, int(ti)) : std::vector<MenuItem>{};
+    // The world is unchanged until this town's decision is applied below.
+    const Object* offer_hall = items.empty() ? nullptr : town_hall(w, int(ti));
     for (const auto& item : items) {
       // Reprice with this tick's strategist speed before the BuildMode command is applied.
       bool available = item.enabled || std::string(item.why_not) == "no gold";
@@ -48,16 +50,19 @@ void GameSim::run_ai(World& w) {
       if (!available) continue;
       ai::Offer offer; offer.type = item.type; offer.price = price;
       offer.placeable = !item.construct;
-      if (item.construct) {
+      if (item.construct && offer_hall) {
         // G: search eight tiles around the town, using resource bytes for economic placement.
         // Exact reference placement and mine/farm rankings remain unresolved.
         int64_t best = -1;
         const auto& h = rules_->type(item.type).harvest;
-        for (int radius = 0; radius <= 8; ++radius)
-          for (int y = town.y - radius; y <= town.y + radius; ++y)
-            for (int x = town.x - radius; x <= town.x + radius; ++x) {
+        // Non-economic sites all score zero. The first valid site already wins
+        // the stable tie break, so later candidates cannot improve the offer.
+        const bool ranked = h.terrain && (h.rate_a != 0 || h.rate_b != 0);
+        for (int radius = 0; radius <= 8 && (ranked || best < 0); ++radius)
+          for (int y = town.y - radius; y <= town.y + radius && (ranked || best < 0); ++y)
+            for (int x = town.x - radius; x <= town.x + radius && (ranked || best < 0); ++x) {
               if (std::max(std::abs(x - town.x), std::abs(y - town.y)) != radius ||
-                  !automatic_site(w, town.side, item.type, x, y, int(ti))) continue;
+                  !automatic_site(w, town.side, item.type, x, y, int(ti), offer_hall)) continue;
               int64_t score = 0;
               if (h.terrain) for (int cell = 0; cell < 49; ++cell) if (h.occupancy[cell] == 2) {
                 int rx = x + cell % 7 - 3, ry = y + cell / 7 - 3;

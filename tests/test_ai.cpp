@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include "temp_dir.hpp"
@@ -1123,7 +1124,7 @@ static void completion_skirmish(std::shared_ptr<const RulesData> rules) {
                 side, buildings[side], recruits[side], attacks[side]);
 }
 
-static void smoke(std::shared_ptr<const RulesData> rules) {
+static void smoke(std::shared_ptr<const RulesData> rules, int ticks = 14400) {
   // Use ranged recruits in this synthetic pressure soak so melee crowding at
   // durable halls cannot end opposition after production timing changes.
   // Keep the footman's price, nominal time and build-tree slot, but use the
@@ -1174,27 +1175,38 @@ static void smoke(std::shared_ptr<const RulesData> rules) {
   CHECK(sa.attach_script(AZTEC_AI_ECONOMY_SCRIPT)); CHECK(sb.attach_script(AZTEC_AI_ECONOMY_SCRIPT));
   sa.init(a); sb.init(b);
   bool construction = false, movement = false, casualties = false;
-  std::array<int, 4> waves{}, shots{}, losses{}, births{};
+  const size_t intervals = size_t((ticks + 3599) / 3600);
+  std::vector<int> waves(intervals), shots(intervals), losses(intervals), births(intervals);
   std::array<int, 2> side_waves{};
-  std::array<std::array<int, 2>, 4> side_shots{}, side_recruits{}, side_purchases{};
+  std::vector<std::array<int, 2>> side_shots(intervals), side_recruits(intervals), side_purchases(intervals);
   std::array<std::array<int, 90>, 2> wave_composition{};
   std::vector<uint64_t> hashes{sa.state_hash(a)};
   sa.set_ai_observer([&](uint64_t tick, const AiEvent& event) {
-    if (std::string(event.kind) != "launch" || tick == 0 || tick > 14400) return;
+    if (std::string(event.kind) != "launch" || tick == 0 || tick > uint64_t(ticks)) return;
     const size_t interval = size_t((tick - 1) / 3600);
     ++waves[interval]; ++side_waves[size_t(event.side)];
     for (size_t type = 0; type < 90; ++type) wave_composition[size_t(event.side)][type] += event.composition[type];
   });
-  const int ticks = 20 * 60 * 12;
+  double tick_ms = 0, max_tick_ms = 0;
+  struct PriorObject { int32_t cooldown; bool alive; };
+  std::vector<PriorObject> prior_objects;
   for (int t = 0; t < ticks; ++t) {
     if (t == 100 || t == 110) {
       Command c; c.type = Pct::PauseBuild; c.side = 0; c.a = t == 100 ? 1 : 0;
       sa.submit(c); sb.submit(c);
     }
     auto previous = a.ai_towns;
-    const auto objects = a.objects;
+    // The pressure checks read only these fields; avoid copying every object
+    // and its owned vectors on each instrumented tick.
+    prior_objects.clear();
+    for (const auto& o : a.objects) prior_objects.push_back({o.cooldown, o.alive});
+    const auto& objects = prior_objects;
     const int cash = a.side_state[0].money;
-    a.begin_tick(); b.begin_tick(); sa.tick(a); sb.tick(b);
+    const auto start = std::chrono::steady_clock::now();
+    a.begin_tick(); sa.tick(a);
+    const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    tick_ms += elapsed; max_tick_ms = std::max(max_tick_ms, elapsed);
+    b.begin_tick(); sb.tick(b);
     const auto net_income = a.ai_towns[0].harvested - previous[0].harvested -
                             (a.ai_towns[0].spent - previous[0].spent);
     for (size_t side = 0; side < 2; ++side)
@@ -1227,9 +1239,9 @@ static void smoke(std::shared_ptr<const RulesData> rules) {
     }
   }
   CHECK(construction); CHECK(movement); CHECK(casualties);
-  std::printf("Wave completions by five-minute interval: %d %d %d %d\n", waves[0], waves[1], waves[2], waves[3]);
+  std::printf("Skirmish timing: %d ticks, mean %.6f ms, max %.6f ms\n", ticks, tick_ms / ticks, max_tick_ms);
   for (size_t i = 0; i < waves.size(); ++i) {
-    std::printf("Interval %zu: %d shots, %d losses, %d births\n", i, shots[i], losses[i], births[i]);
+    std::printf("Interval %zu: %d waves, %d shots, %d losses, %d births\n", i, waves[i], shots[i], losses[i], births[i]);
     CHECK(waves[i] > 0 && shots[i] > 0 && losses[i] > 0 && births[i] > 0);
     for (size_t side = 0; side < 2; ++side) {
       std::printf("  Side %zu: %d shots, %d recruits, %d purchases\n", side,
@@ -1259,13 +1271,37 @@ static void smoke(std::shared_ptr<const RulesData> rules) {
       CHECK(current.state_hash(w) == hashes[size_t(tick - 1)]);
     });
   CHECK(sim->state_hash(replay) == sa.state_hash(a));
-  std::printf("20-minute skirmish: %d ticks, %zu objects, hash %016llx\n", ticks, a.objects.size(),
+  std::printf("Sustained skirmish: %d ticks, %zu objects, hash %016llx\n", ticks, a.objects.size(),
               static_cast<unsigned long long>(sa.state_hash(a)));
 }
+static void placement_bound(std::shared_ptr<const RulesData> rules) {
+  auto w = world();
+  GameSim sim(rules, Modifications::faithful()); sim.init(w);
+  const auto& town = w.mission.towns[0];
+  int accepted = 0;
+  for (int type = 0; type < 90; ++type) if (rules->type(type).structure)
+    for (int y = 0; y < w.terrain.h; ++y) for (int x = 0; x < w.terrain.w; ++x)
+      if (sim.can_place(w, 0, type, x, y, nullptr, nullptr, 0)) {
+        CHECK(std::max(std::abs(x - town.x), std::abs(y - town.y)) < 12);
+        ++accepted;
+      }
+  CHECK(accepted > 0);
+}
+
 int main(int argc, char** argv) {
   auto rules = std::make_shared<RulesData>(); CHECK(rules->load_dir(AZTEC_TEST_RULES_DIR));
-  if (argc > 1 && std::string(argv[1]) == "--smoke") smoke(rules); else { unit(*rules); reinforcements(*rules); threatened_plan(*rules); army_scenarios(rules); initialization(rules); neutral_computer(rules); sparse_towns(rules); observation(rules); town_orders(rules); enemy_price_mask(rules); remembered_intelligence(*rules); plan_allocation(rules); scripted(rules); }
-  if (!(argc > 1 && std::string(argv[1]) == "--smoke")) {
+  const bool soaking = argc > 1 && (std::string(argv[1]) == "--smoke" || std::string(argv[1]) == "--soak");
+  if (argc > 1 && std::string(argv[1]) == "--soak") {
+    if (argc != 3) return 2;
+    try {
+      size_t end = 0; const std::string text = argv[2];
+      const int ticks = std::stoi(text, &end);
+      if (end != text.size() || ticks < 3600 || ticks > 10000000 || (ticks % 3600 < 1800 && ticks % 3600 != 0)) return 2;
+      smoke(rules, ticks);
+    } catch (const std::exception&) { return 2; }
+  } else if (soaking) smoke(rules); else { unit(*rules); reinforcements(*rules); threatened_plan(*rules); army_scenarios(rules); initialization(rules); neutral_computer(rules); sparse_towns(rules); observation(rules); town_orders(rules); enemy_price_mask(rules); remembered_intelligence(*rules); plan_allocation(rules); scripted(rules); }
+  if (!soaking) {
+    placement_bound(rules);
     completion_rules(*rules); construction_lifecycle(rules); completion_skirmish(rules);
     scoring(*rules); composition(); threat_rules(*rules); prices_and_caps(*rules); money_and_cancellation(rules); expansion_rules(*rules);
   }

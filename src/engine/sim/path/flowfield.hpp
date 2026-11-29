@@ -11,6 +11,8 @@ struct Cell { int x, y; };
 class FlowField {
  public:
   static constexpr u32 kInf = 0xffffffffu;
+  static constexpr size_t kCacheByteBudget = 16 * 1024 * 1024;
+  static constexpr size_t kCacheEntryBudget = 128;
   // Build from one or more goal cells (e.g. the free ring around a building). Cells blocked for `cls` are never entered
   // (a blocked goal cell is moved to the nearest free tile). `wall_penalty` adds cost to tiles touching a wall.
   void build(const NavGrid& g, MoveClass cls, const Cell* goals, int ngoals, int wall_penalty = 4);
