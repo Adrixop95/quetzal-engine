@@ -346,7 +346,172 @@ static void test_dense_unstick_arrival() {
   }
 }
 
+static void test_route_cache() {
+  RouteCache cache;
+  auto compare = [&](const NavGrid& grid, MoveClass cls, Cell start, Cell goal, int penalty) {
+    const auto expected = legacy_astar(grid, cls, start, goal, penalty);
+    for (int repetition = 0; repetition < 2; ++repetition) {
+      const auto before = grid.state_hash();
+      const auto actual = cache.query(grid, cls, start, goal, penalty);
+      CHECK(grid.state_hash() == before);
+      CHECK(actual.found == expected.found && actual.cost == expected.cost && actual.expanded == expected.expanded);
+      CHECK(actual.tiles.size() == expected.tiles.size());
+      for (size_t i = 0; i < std::min(actual.tiles.size(), expected.tiles.size()); ++i)
+        CHECK(actual.tiles[i].x == expected.tiles[i].x && actual.tiles[i].y == expected.tiles[i].y);
+      CHECK(cache.size() <= RouteCache::kEntryBudget && cache.bytes() <= RouteCache::kByteBudget);
+    }
+  };
+  NavGrid grid(20, 18);
+  for (int trial = 0; trial < 180; ++trial) {
+    grid.set_terrain(int(rnd() % 20), int(rnd() % 18), u8(rnd() % 3));
+    for (auto cls : {MoveClass::Small, MoveClass::Large, MoveClass::Water})
+      compare(grid, cls, {2, 2}, {int(rnd() % 20), int(rnd() % 18)}, trial % 7);
+  }
+  auto first = grid, second = grid;
+  CHECK(first.same_query_state(grid) && second.same_query_state(grid));
+  first.add_block(3, 3, 4, 4, 1); second.add_block(12, 8, 4, 4, 1);
+  CHECK(first.version() == second.version());
+  CHECK(!first.same_query_state(second) && !first.same_query_state(grid));
+  for (const auto* occupied : {&first, &second, &grid})
+    compare(*occupied, MoveClass::Small, {2, 2}, {15, 12}, 4);
+  first.add_block(3, 3, 4, 4, -1);
+  compare(first, MoveClass::Small, {2, 2}, {15, 12}, 4);
+  NavGrid counted(20, 18);
+  counted.add_block(3, 3, 2, 2, 1);
+  compare(counted, MoveClass::Small, {2, 2}, {15, 12}, 4);
+  const size_t entries = cache.size();
+  const auto passability_hash = counted.passability_hash(), state_hash = counted.state_hash();
+  counted.add_block(3, 3, 2, 2, 1);
+  CHECK(counted.passability_hash() == passability_hash && counted.state_hash() != state_hash);
+  compare(counted, MoveClass::Small, {2, 2}, {15, 12}, 4);
+  CHECK(cache.size() == entries);
+  counted.add_block(3, 3, 2, 2, -1);
+  counted.add_block(3, 3, 2, 2, -1);
+  compare(counted, MoveClass::Small, {2, 2}, {15, 12}, 4);
+  grid = NavGrid(20, 18);
+  compare(grid, MoveClass::Small, {2, 2}, {15, 12}, 4);
+  cache.clear();
+  NavGrid medium(160, 160);
+  for (int trial = 0; trial < 80; ++trial) {
+    medium.set_terrain(20 + trial, 100, 0);
+    compare(medium, MoveClass::Small, {2, 2}, {8, 8}, 4);
+  }
+  CHECK(cache.size() < 80); // Payload budget evicts entries before the count limit.
+  NavGrid oversized(1200, 1200);
+  compare(oversized, MoveClass::Small, {2, 2}, {3, 3}, 4);
+  cache.clear(); CHECK(cache.size() == 0 && cache.bytes() == 0);
+}
+
+static void test_blocked_goal_bound() {
+  for (int trial = 0; trial < 120; ++trial) {
+    NavGrid grid; random_grid(grid, 32, 28, 25);
+    const Cell start{int(rnd() % 32), int(rnd() % 28)}, goal{int(rnd() % 32), int(rnd() % 28)};
+    for (auto cls : {MoveClass::Small, MoveClass::Large, MoveClass::Water}) {
+      const int penalty = trial % 9;
+      const auto before = legacy_astar(grid, cls, start, goal, penalty, true);
+      const auto after = legacy_astar(grid, cls, start, goal, penalty);
+      CHECK(before.found == after.found && before.cost == after.cost);
+      CHECK(after.expanded <= before.expanded && after.tiles.size() == before.tiles.size());
+      for (size_t i = 0; i < std::min(before.tiles.size(), after.tiles.size()); ++i)
+        CHECK(before.tiles[i].x == after.tiles[i].x && before.tiles[i].y == after.tiles[i].y);
+    }
+  }
+  NavGrid grid(80, 60);
+  grid.add_block(40, 30, 1, 1, 1);
+  const auto before = legacy_astar(grid, MoveClass::Small, {39, 30}, {40, 30}, 4, true);
+  const auto after = legacy_astar(grid, MoveClass::Small, {39, 30}, {40, 30});
+  CHECK(!after.found && after.tiles.size() == 1 && after.cost == 0);
+  CHECK(after.expanded == 1 && before.expanded > 4000);
+}
+
+static void test_wall_cache() {
+  auto compare = [&](const NavGrid& grid) {
+    const auto hash = grid.state_hash();
+    for (auto cls : {MoveClass::Small, MoveClass::Large, MoveClass::Water})
+      for (int y = -1; y <= grid.height(); ++y) for (int x = -1; x <= grid.width(); ++x) {
+        bool expected = false;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
+          if (dx || dy) expected |= grid.blocked(x + dx, y + dy, cls);
+        CHECK(grid.near_wall(x, y, cls) == expected);
+        CHECK(grid.near_wall(x, y, cls) == expected);
+      }
+    CHECK(grid.state_hash() == hash);
+  };
+  NavGrid grid(12, 10);
+  compare(grid);
+  for (int i = 0; i < 12; ++i) {
+    grid.set_terrain(i, 4, u8(i % 3)); compare(grid);
+    grid.add_block(i, 5, 2, 2, 1); compare(grid);
+    auto copy = grid;
+    copy.add_block(0, 0, 3, 3, 1); grid.add_block(8, 7, 3, 3, 1);
+    CHECK(copy.version() == grid.version()); compare(copy); compare(grid);
+    grid.add_block(i, 5, 2, 2, -1); compare(grid);
+  }
+  grid.reset(7, 9); compare(grid);
+}
+
+static void test_integration_cache() {
+  auto compare = [&](const NavGrid& grid, MoveClass cls, std::vector<Cell> goals, int penalty) {
+    auto fresh = grid.query_snapshot();
+    FlowField expected; expected.build(fresh, cls, goals.data(), int(goals.size()), penalty);
+    for (int repetition = 0; repetition < 2; ++repetition) {
+      FlowField actual; actual.build(grid, cls, goals.data(), int(goals.size()), penalty);
+      CHECK(actual.state_hash() == expected.state_hash() && actual.version() == grid.version());
+      for (int y = 0; y < grid.height(); ++y) for (int x = 0; x < grid.width(); ++x) {
+        CHECK(actual.cost(x, y) == expected.cost(x, y));
+        int ax = 0, ay = 0, ex = 0, ey = 0;
+        CHECK(actual.step(x, y, ax, ay) == expected.step(x, y, ex, ey));
+        CHECK(ax == ex && ay == ey);
+      }
+      CHECK(grid.integration_cache_bytes() <= FlowField::kCacheByteBudget);
+      CHECK(grid.integration_cache_size() <= FlowField::kCacheEntryBudget);
+    }
+  };
+  NavGrid grid(18, 16);
+  for (int i = 0; i < 12; ++i) {
+    grid.set_terrain(i, 7, u8(i % 3));
+    for (auto cls : {MoveClass::Small, MoveClass::Large, MoveClass::Water})
+      compare(grid, cls, {{4, 4}, {13, 11}}, i % 5);
+  }
+  auto first = grid, second = grid;
+  first.add_block(2, 2, 4, 4, 1); second.add_block(10, 8, 4, 4, 1);
+  CHECK(first.version() == second.version());
+  compare(first, MoveClass::Small, {{4, 4}}, 4);
+  compare(second, MoveClass::Small, {{4, 4}}, 4);
+  compare(grid, MoveClass::Small, {{4, 4}}, 4);
+  NavGrid counted(18, 16);
+  counted.add_block(6, 6, 2, 2, 1);
+  compare(counted, MoveClass::Small, {{4, 4}}, 4);
+  const auto entries = counted.integration_cache_size();
+  counted.add_block(6, 6, 2, 2, 1);
+  compare(counted, MoveClass::Small, {{4, 4}}, 4);
+  CHECK(counted.integration_cache_size() == entries);
+  counted.add_block(6, 6, 2, 2, -1);
+  counted.add_block(6, 6, 2, 2, -1);
+  compare(counted, MoveClass::Small, {{4, 4}}, 4);
+  grid.reset(5, 7); compare(grid, MoveClass::Small, {{4, 4}}, 4);
+  NavGrid small(2, 2);
+  for (int penalty = 0; penalty < 140; ++penalty) {
+    FlowField field; field.build(small, MoveClass::Small, nullptr, 0, penalty);
+    CHECK(small.integration_cache_size() <= FlowField::kCacheEntryBudget);
+  }
+  CHECK(small.integration_cache_size() == FlowField::kCacheEntryBudget);
+  NavGrid medium(384, 384);
+  for (int penalty = 0; penalty < 32; ++penalty) {
+    FlowField field; field.build(medium, MoveClass::Small, nullptr, 0, penalty);
+    CHECK(medium.integration_cache_bytes() <= FlowField::kCacheByteBudget);
+  }
+  CHECK(medium.integration_cache_size() < 32);
+  NavGrid large(2300, 2000);
+  FlowField field; field.build(large, MoveClass::Small, nullptr, 0);
+  CHECK(large.integration_cache_size() == 0);
+}
+
 int main() {
+  test_integration_cache();
+  test_wall_cache();
+  test_blocked_goal_bound();
+  test_route_cache();
   test_connectivity_cache();
   test_math(); test_field_vs_astar(); test_original_corner_cut(); test_courses(); test_determinism(); test_unreachable_goal(); test_large_class(); test_dynamic_block();
   const u64 wall_run = run_goal_beside_wall();

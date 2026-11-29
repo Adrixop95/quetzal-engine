@@ -1,5 +1,7 @@
 #include "astar.hpp"
 #include "wave.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include <utility>
 #include <queue>
 
@@ -12,7 +14,7 @@ constexpr u32 kStep[8] = {10, 10, 10, 10, 14, 14, 14, 14};
 inline u32 octile(int dx, int dy) { dx = dx < 0 ? -dx : dx; dy = dy < 0 ? -dy : dy; int mn = dx < dy ? dx : dy, mx = dx < dy ? dy : dx; return (u32)(14 * mn + 10 * (mx - mn)); }
 }  // namespace
 
-AStarResult legacy_astar(const NavGrid& g, MoveClass cls, Cell start, Cell goal, int wall_penalty) {
+AStarResult legacy_astar(const NavGrid& g, MoveClass cls, Cell start, Cell goal, int wall_penalty, bool exhaustive) {
   AStarResult res;
   const int w = g.width(), h = g.height();
   if (g.blocked(start.x, start.y, cls) || !g.in_bounds(goal.x, goal.y)) return res;
@@ -24,6 +26,27 @@ AStarResult legacy_astar(const NavGrid& g, MoveClass cls, Cell start, Cell goal,
   gc[I(start.x, start.y)] = 0; open.push({octile(goal.x - start.x, goal.y - start.y), 0, I(start.x, start.y)});
   u32 bestIdx = I(start.x, start.y); u32 bestH = octile(goal.x - start.x, goal.y - start.y);
   const bool goal_ok = !g.blocked(goal.x, goal.y, cls);
+  // A blocked goal cannot improve beyond the nearest passable tile's octile
+  // distance. Stop when that lower bound is reached, keeping the original
+  // first-on-ties endpoint and path. Consistent, non-overflowing costs ensure
+  // that its parent chain cannot improve later in the exhaustive search.
+  const bool bounded = !exhaustive && !goal_ok && wall_penalty >= 0 &&
+      u64(w) * u64(h) <= 0xfffffffeu / (u64(wall_penalty) + 28);
+  u32 nearest = 10;
+  if (bounded) {
+    u32 candidate = bestH;
+    // Beyond a searched square, octile distance is at least 10*(radius+1).
+    // Limit this probe so a large impassable area cannot make it more costly
+    // than the search it accelerates. An unattained lower bound is harmless.
+    for (int radius = 1; radius <= 8; ++radius) {
+      for (int y = std::max(0, goal.y - radius); y <= std::min(h - 1, goal.y + radius); ++y)
+        for (int x = std::max(0, goal.x - radius); x <= std::min(w - 1, goal.x + radius); ++x)
+          if (std::max(std::abs(x - goal.x), std::abs(y - goal.y)) == radius && !g.blocked(x, y, cls))
+            candidate = std::min(candidate, octile(goal.x - x, goal.y - y));
+      nearest = std::min(candidate, u32((radius + 1) * 10));
+      if (candidate <= u32((radius + 1) * 10)) break;
+    }
+  }
   while (!open.empty()) {
     Node n = open.top(); open.pop();
     if (n.g != gc[n.idx]) continue;
@@ -32,6 +55,7 @@ AStarResult legacy_astar(const NavGrid& g, MoveClass cls, Cell start, Cell goal,
     u32 hh = octile(goal.x - x, goal.y - y);
     if (hh < bestH) { bestH = hh; bestIdx = n.idx; }
     if (goal_ok && x == goal.x && y == goal.y) { bestIdx = n.idx; res.found = true; break; }
+    if (bounded && hh == nearest) break;
     for (int d = 0; d < 8; ++d) {
       int nx = x + kDx[d], ny = y + kDy[d];
       if (g.blocked(nx, ny, cls)) continue;
@@ -58,6 +82,43 @@ AStarResult astar(const NavGrid& g, MoveClass cls, Cell start, Cell goal, int wa
     result.cost = (wave.cells[size_t(end.y) * g.width() + end.x] >> 4) - 2;
   }
   result.tiles = std::move(wave.tiles);
+  return result;
+}
+
+AStarResult RouteCache::query(const NavGrid& grid, MoveClass cls, Cell start, Cell goal, int penalty) {
+  const u64 fingerprint = grid.passability_hash();
+  for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+    const auto& entry = *it;
+    if (entry.snapshot->fingerprint == fingerprint && entry.cls == cls && entry.penalty == penalty &&
+        entry.start.x == start.x && entry.start.y == start.y && entry.goal.x == goal.x && entry.goal.y == goal.y &&
+        (entry.snapshot->grid.same_query_state(grid) || entry.snapshot->grid.same_passability(grid))) {
+      auto result = entry.result;
+      entries_.splice(entries_.end(), entries_, it);
+      return result;
+    }
+  }
+  auto result = legacy_astar(grid, cls, start, goal, penalty);
+  const size_t grid_bytes = size_t(grid.width()) * grid.height() * (sizeof(u8) + sizeof(u16));
+  const size_t bytes = result.tiles.size() * sizeof(Cell);
+  // Large maps still use the original query without retaining an oversized snapshot.
+  if (grid_bytes > kByteBudget || bytes > kByteBudget - grid_bytes) return result;
+  std::shared_ptr<Snapshot> snapshot;
+  for (const auto& entry : entries_)
+    if (entry.snapshot->fingerprint == fingerprint &&
+        (entry.snapshot->grid.same_query_state(grid) || entry.snapshot->grid.same_passability(grid))) {
+      snapshot = entry.snapshot; break;
+    }
+  if (!snapshot) snapshot = std::make_shared<Snapshot>(Snapshot{fingerprint, grid.query_snapshot(), grid_bytes});
+  while (!entries_.empty() && (entries_.size() >= kEntryBudget ||
+         bytes_ + bytes + (snapshot->entries ? 0 : grid_bytes) > kByteBudget)) {
+    auto& oldest = entries_.front();
+    bytes_ -= oldest.bytes;
+    if (--oldest.snapshot->entries == 0) bytes_ -= oldest.snapshot->bytes;
+    entries_.pop_front();
+  }
+  entries_.push_back({snapshot, cls, start, goal, penalty, result, bytes});
+  if (snapshot->entries++ == 0) bytes_ += grid_bytes;
+  bytes_ += bytes;
   return result;
 }
 

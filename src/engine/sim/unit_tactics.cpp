@@ -75,7 +75,7 @@ void GameSim::path_tactic(UnitTactic& t, const Object& leader, int x, int y) {
   auto cls = mover_->agents()[size_t(leader.mover)].cls;
   // G: use the independent A* route for tile steps. WaveSearch permits blocked
   // endpoints and diagonal corner crossings that order_step cannot execute.
-  auto route = path::legacy_astar(nav_, cls, {t.x, t.y}, {x, y});
+  auto route = route_cache_.query(nav_, cls, {t.x, t.y}, {x, y});
   if (!route.found) ++mover_->agents_mut()[size_t(leader.mover)].path_failures;
   for (size_t i = 1; i < route.tiles.size(); ++i) t.path.emplace_back(route.tiles[i].x, route.tiles[i].y);
   // V: a failed path stops a moving controller; other states are preserved.
@@ -236,7 +236,7 @@ void GameSim::member_step(World& w, Object& o, int x, int y, bool combat) {
     return false;
   };
   if (!combat) {
-    auto route = path::legacy_astar(nav_, a.cls, {sx, sy}, {x, y});
+    auto route = route_cache_.query(nav_, a.cls, {sx, sy}, {x, y});
     if (route.tiles.size() > 1) {
       const auto next = route.tiles[1];
       if (!fellow_at(next.x, next.y) && mover_->order_step(uint32_t(o.mover), next)) return;
@@ -258,7 +258,7 @@ void GameSim::member_step(World& w, Object& o, int x, int y, bool combat) {
       }
       for (const auto& other : w.objects)
         if (present(other) && nonfriendly(w, o.side, other.side)) block(tile(other.cur_x), tile(other.cur_y));
-      auto detour = path::legacy_astar(occupied, a.cls, {sx, sy}, {x, y});
+      auto detour = route_cache_.query(occupied, a.cls, {sx, sy}, {x, y});
       if (detour.tiles.size() > 1) mover_->order_step(uint32_t(o.mover), detour.tiles[1]);
     }
     return;

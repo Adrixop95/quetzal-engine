@@ -2899,3 +2899,56 @@ passed all 15 missions and confirmed 199 approximate sites, zero unsupported
 sites and one intentional parser no-op; the private manifest matches the binary
 and gap catalogue. Pre-commit passed. Native Windows/macOS execution and original
 reference parity remain unverified.
+## Soak and performance checks (2026-11-28)
+
+**V construction property / clone regression coverage:** the `soak` CTest label
+adds fifteen invented 240-tick worlds with sight/fog inputs, a 3,600-tick
+sustained-opposition skirmish and failure controls for the collection tool.
+The skirmish also accepts longer budgets, including 60,000 ticks. Every tick
+matches command-log replay; the skirmish separately matches a second viewing side
+and requires attacks, firing, losses and births throughout its observation windows.
+The Linux sanitizer and native portability CI selections now include this label.
+
+`tools/soak.py` collects all fifteen campaign diagnostics with private installation
+copies, dummy SDL, mandatory namespaces, hard timeouts, pinned binary hashes and
+private reports. It checks the exact horizon and observed AI timer advancement.
+Diagnostic controls enable computer planning for every non-neutral side and
+continue after mission outcomes without resetting them. These are stress controls,
+not normal campaign completion. The existing general side-plan executor and
+nested-controller fidelity remain dependencies; no missing task is assumed merged.
+
+Profiling identified fog merging/sight stamping as a major cost. Fog now reuses a
+temporary vision buffer across sides and reduces changed bytes without conditional
+stores. Placement previews reserve their bounded capacity, and AI searches stop
+after the first valid site when later sites cannot improve its zero score. Resource
+ranking and deterministic tie breaks are retained. Hall resolution is reused
+within unchanged placement searches, and automatic construction retries prune
+centres outside radius 11 using the existing body-cell distance/footprint bounds.
+All-type synthetic placement checks cover that bound. Wall proximity and
+integration matrices also use bounded, mutation-safe derived caches; cold/cached
+costs, steps and versioned hashes are compared explicitly. A per-simulation legacy-route
+cache also reuses exact queries over identical full passability grids, including
+occupancy detours and failed routes. Shared snapshots, 512-entry/4-MiB payload
+limits and LRU eviction bound derived storage. Mutation/reset/eviction controls
+compare complete results against uncached A*; cache contents do not enter hashes
+or saves. The blocked-destination A* bound preserves complete paths,
+costs and first-on-ties endpoints while avoiding exhaustive floods once a
+certified closest-approach bound is reached. Seeded all-class tests compare
+against exhaustive traversal; only diagnostic expansion counts change.
+The full Release acceptance completes all fifteen 20,000-tick campaign diagnostics
+and their replays, plus the 60,000-tick sustained skirmish with replay/view checks.
+Campaign mean is 13.764 ms/tick on the shared host; mission 14 is slowest at
+65.257 ms mean and 138.177 ms p99. The 83-ms target is unmet at the tail on this
+host; older-laptop headroom remains unverified. Deterministic regression success
+is not game parity.
+As of 2026-11-29, ASan/UBSan completes thirteen campaign cases at 20,000 ticks
+plus replay and the full 60,000-tick skirmish. All 260,013 exported campaign
+boundaries match Release; skirmish window metrics and its final hash also match.
+The full instrumented campaign acceptance is incomplete for missions 13 and 14:
+repeated agent interruptions ended the long attempts, and the sandbox denies
+persistent user session access. Incomplete attempts are excluded from pass counts.
+See [soak_report.md](soak_report.md) for aggregate measurements, reproduction and
+evidence limits. No original executable
+or reference runtime was launched. Local leak detection remains unavailable under
+sandbox tracing; CI keeps it enabled. Native CI and older-laptop timings need
+execution on those hosts.

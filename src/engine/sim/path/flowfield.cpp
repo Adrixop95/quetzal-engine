@@ -1,15 +1,72 @@
 #include "flowfield.hpp"
+#include <list>
 
 namespace aztec::path {
+
+struct FieldCache {
+  struct Snapshot {
+    u64 fingerprint;
+    NavGrid grid;
+    size_t bytes, entries = 0;
+  };
+  struct Entry {
+    std::shared_ptr<Snapshot> snapshot;
+    std::shared_ptr<const u8> identity;
+    u32 version;
+    MoveClass cls;
+    int penalty;
+    std::vector<Cell> goals;
+    std::vector<u32> costs;
+    u64 hash;
+    size_t bytes;
+  };
+  std::list<Entry> entries;
+  size_t bytes = 0;
+};
+
+size_t NavGrid::integration_cache_bytes() const { return fields_ ? fields_->bytes : 0; }
+size_t NavGrid::integration_cache_size() const { return fields_ ? fields_->entries.size() : 0; }
 
 namespace {
 constexpr int kDx[8] = {1, -1, 0, 0, 1, 1, -1, -1};
 constexpr int kDy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
 constexpr u32 kStep[8] = {10, 10, 10, 10, 14, 14, 14, 14};
+u64 field_hash(int w, int h, MoveClass cls, u32 version, const std::vector<u32>& costs) {
+  u64 hash = 1469598103934665603ull;
+  auto mix = [&](u64 value) { hash = (hash ^ value) * 1099511628211ull; };
+  mix(w); mix(h); mix(u32(cls)); mix(version); mix(costs.size());
+  for (u32 value : costs) mix(value);
+  return hash;
+}
 }  // namespace
 
 void FlowField::build(const NavGrid& g, MoveClass cls, const Cell* goals, int ngoals, int wall_penalty) {
   w_ = g.width(); h_ = g.height(); cls_ = cls; grid_ = &g; version_ = g.version();
+  // Retain only pure matrix data. In particular, a reused field must borrow
+  // the current grid rather than the grid of the original query.
+  const size_t bytes = size_t(w_) * h_ * sizeof(u32) + (ngoals > 0 ? size_t(ngoals) * sizeof(Cell) : 0);
+  const size_t grid_bytes = size_t(w_) * h_ * (sizeof(u8) + sizeof(u16));
+  const bool cacheable = ngoals >= 0 && bytes <= kCacheByteBudget && grid_bytes <= kCacheByteBudget - bytes;
+  const u64 fingerprint = cacheable ? g.passability_hash() : 0;
+  if (cacheable) {
+    if (!g.fields_) g.fields_ = std::make_shared<FieldCache>();
+    auto& cache = *g.fields_;
+    for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
+      if (it->cls != cls ||
+          it->penalty != wall_penalty || it->goals.size() != size_t(ngoals)) continue;
+      bool same = true;
+      for (int i = 0; i < ngoals; ++i)
+        same &= it->goals[size_t(i)].x == goals[i].x && it->goals[size_t(i)].y == goals[i].y;
+      if (!same) continue;
+      if (!(it->identity == g.query_identity_ && it->version == version_) &&
+          (it->snapshot->fingerprint != fingerprint || !it->snapshot->grid.same_passability(g))) continue;
+      cost_ = it->costs;
+      state_hash_ = it->version == version_ ? it->hash : field_hash(w_, h_, cls_, version_, cost_);
+      it->identity = g.query_identity_; it->version = version_; it->hash = state_hash_;
+      cache.entries.splice(cache.entries.end(), cache.entries, it);
+      return;
+    }
+  }
   cost_.assign((size_t)w_ * h_, kInf);
   const u32 kMaxStep = 14 + (u32)wall_penalty;
   std::vector<std::vector<u32>> buckets(kMaxStep + 1);
@@ -41,10 +98,28 @@ void FlowField::build(const NavGrid& g, MoveClass cls, const Cell* goals, int ng
     ++cur;
   }
   // Costs are immutable until the next build; cache their digest off the tick path.
-  state_hash_ = 1469598103934665603ull;
-  auto mix = [&](u64 value) { state_hash_ = (state_hash_ ^ value) * 1099511628211ull; };
-  mix(w_); mix(h_); mix(u32(cls_)); mix(version_); mix(cost_.size());
-  for (u32 value : cost_) mix(value);
+  state_hash_ = field_hash(w_, h_, cls_, version_, cost_);
+  if (cacheable) {
+    auto& cache = *g.fields_;
+    std::shared_ptr<FieldCache::Snapshot> snapshot;
+    for (const auto& entry : cache.entries)
+      if (entry.snapshot->fingerprint == fingerprint &&
+          (entry.snapshot->grid.same_query_state(g) || entry.snapshot->grid.same_passability(g))) {
+        snapshot = entry.snapshot; break;
+      }
+    if (!snapshot) snapshot = std::make_shared<FieldCache::Snapshot>(FieldCache::Snapshot{fingerprint, g.query_snapshot(), grid_bytes});
+    while (!cache.entries.empty() && (cache.entries.size() >= kCacheEntryBudget ||
+           cache.bytes + bytes + (snapshot->entries ? 0 : grid_bytes) > kCacheByteBudget)) {
+      auto& oldest = cache.entries.front(); cache.bytes -= oldest.bytes;
+      if (--oldest.snapshot->entries == 0) cache.bytes -= oldest.snapshot->bytes;
+      cache.entries.pop_front();
+    }
+    std::vector<Cell> saved_goals;
+    if (ngoals > 0) saved_goals.assign(goals, goals + ngoals);
+    cache.entries.push_back({snapshot, g.query_identity_, version_, cls, wall_penalty, std::move(saved_goals), cost_, state_hash_, bytes});
+    if (snapshot->entries++ == 0) cache.bytes += grid_bytes;
+    cache.bytes += bytes;
+  }
 }
 
 bool FlowField::step(int x, int y, int& nx, int& ny) const {

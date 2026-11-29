@@ -81,7 +81,7 @@ jobs:
       - name: Build all independent targets
         run: cmake --build build_sanitize --parallel 2
       - name: Run synthetic checks including malformed inputs
-        run: ctest --test-dir build_sanitize -L unit --output-on-failure
+        run: ctest --test-dir build_sanitize -L 'unit|soak' --output-on-failure
 
   build:
     runs-on: ubuntu-24.04
@@ -193,7 +193,7 @@ jobs:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
           AZTEC_DETERMINISM_TRACE: ${{ github.workspace }}/build_ci/determinism.trace
-        run: ctest --test-dir build_ci -C Release -L unit --output-on-failure
+        run: ctest --test-dir build_ci -C Release -L 'unit|soak' --output-on-failure
       - uses: actions/upload-artifact@v4
         with:
           name: determinism-${{ matrix.compiler }}

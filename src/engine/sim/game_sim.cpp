@@ -177,6 +177,7 @@ void GameSim::init(World& w) {
   }
   for (SideState& s : w.side_state) { s.selected_tactic = -1; s.selected_ids.clear(); }
   nav_ = path::NavGrid();
+  route_cache_.clear();
   if (w.passability.w == w.terrain.w && w.passability.h == w.terrain.h && !w.passability.v.empty())
     nav_.load_dat(w.passability.w, w.passability.h, w.passability.v.data());
   else
@@ -285,9 +286,10 @@ int GameSim::producing_town(const World& w, int side, const std::vector<uint32_t
 const Object* GameSim::town_hall(const World& w, int town) const {
   if (town < 0 || town >= int(w.mission.towns.size())) return nullptr;
   const TownDef& t = w.mission.towns[size_t(town)];
+  const int hall_type = rules_->town_building(t.type, t.race);
   for (const Object& o : w.objects)
     if (o.alive && !o.removed && o.side == t.side && o.town == t.index &&
-        (o.town_hall || o.type == rules_->town_building(t.type, t.race))) return &o;
+        (o.town_hall || o.type == hall_type)) return &o;
   return nullptr;
 }
 
@@ -297,8 +299,11 @@ int GameSim::upgrade_level(int race, int type) const {
   return -1;
 }
 
-bool GameSim::automatic_site(const World& w, int side, int type, int tx, int ty, int town) const {
-  if (!can_place(w, side, type, tx, ty, nullptr, nullptr, town)) return false;
+bool GameSim::automatic_site(const World& w, int side, int type, int tx, int ty, int town, const Object* hall) const {
+  if (hall) {
+    const auto cells = placement_cells_at_hall(w, side, type, tx, ty, town, nullptr, hall);
+    if (cells.empty() || std::any_of(cells.begin(), cells.end(), [](const auto& cell) { return cell.blocked; })) return false;
+  } else if (!can_place(w, side, type, tx, ty, nullptr, nullptr, town)) return false;
   const auto& candidate = rules_->type(type);
   int x0, y0, x1, y1; footprint(candidate, tx, ty, x0, y0, x1, y1);
   // Automatic towns need walkable gaps between structures. Exact mask overlap
@@ -348,7 +353,7 @@ bool GameSim::start_structure(World& w, int side, QueueItem& item) {
     return true;
   }
   auto place = [&](int x, int y) {
-    if (!automatic_site(w, side, item.type, x, y, item.town)) return false;
+    if (!automatic_site(w, side, item.type, x, y, item.town, hall)) return false;
     uint32_t id = spawn(w, item.type, side, x * kTilePx + kTilePx / 2, y * kTilePx + kTilePx / 2, 0, true);
     item.object = id;
     initialize_repair(w, *w.find_mut(id), item.created_clock);
@@ -356,7 +361,10 @@ bool GameSim::start_structure(World& w, int side, QueueItem& item) {
     w.find_mut(id)->tactic = town.scenario_id;
     return true;
   };
-  int limit = std::max(w.terrain.w, w.terrain.h);
+  // Every occupied body cell must be within seven tiles of the hall on each
+  // axis. Supported footprints extend at most four tiles from their centre;
+  // a centre twelve or more tiles away therefore cannot produce a valid site.
+  const int limit = std::min(12, std::max(w.terrain.w, w.terrain.h));
   for (int radius = 0; radius < limit; ++radius)
     for (int y = std::max(0, ty - radius); y <= std::min(w.terrain.h - 1, ty + radius); ++y) {
       if (y == ty - radius || y == ty + radius) {
@@ -993,10 +1001,14 @@ std::vector<MenuItem> GameSim::menu(const World& w, int side, int town) const {
 
 std::vector<PlacementCell> GameSim::placement_cells(const World& w, int side, int type, int tx, int ty,
     int town, const QueueItem* reservation) const {
+  if (town < 0) town = town_index(w, side);
+  return placement_cells_at_hall(w, side, type, tx, ty, town, reservation, town_hall(w, town));
+}
+
+std::vector<PlacementCell> GameSim::placement_cells_at_hall(const World& w, int side, int type, int tx, int ty,
+    int town, const QueueItem* reservation, const Object* hall) const {
   const auto& r = rules_->type(type);
   if (!r.structure || !nav_.in_bounds(tx, ty)) return {{tx, ty, "outside map"}};
-  if (town < 0) town = town_index(w, side);
-  const Object* hall = town_hall(w, town);
   const char* global = nullptr;
   if (!hall || hall->side != side || hall->progress < 1000) global = "needs town hall";
   const bool strict = !modifications_.relaxed_placement;
@@ -1009,6 +1021,7 @@ std::vector<PlacementCell> GameSim::placement_cells(const World& w, int side, in
   if (int64_t(x1) - x0 > 7 || int64_t(y1) - y0 > 7) return {{tx, ty, "invalid footprint"}};
   bool deposit = false;
   std::vector<PlacementCell> cells;
+  if (x1 >= x0 && y1 >= y0) cells.reserve(size_t(x1 - x0 + 1) * size_t(y1 - y0 + 1));
   const auto* light = visibility_layer(w, side);
   for (int y = y0; y <= y1; ++y) for (int x = x0; x <= x1; ++x) {
     if (!occupies(r, tx, ty, x, y)) continue;
@@ -2211,6 +2224,7 @@ void GameSim::update_fog(World& w) {
   }
   if (w.visibility.sides.empty()) w.visibility.sides.resize(w.side_state.size());
   bool changed = false;
+  std::vector<uint8_t> vision(glow.size());
   for (size_t side = 0; side < w.visibility.sides.size(); side++) {
     VisFile::Layer& l = w.visibility.sides[side];
     if (l.w != mw || l.h != mh || l.v.size() != size_t(mw) * mh) {
@@ -2223,7 +2237,7 @@ void GameSim::update_fog(World& w) {
                 uint8_t(152 - std::min(152, int(l.v[size_t(y) * l.w + x])));
       l = std::move(expanded); changed = true;
     }
-    std::vector<uint8_t> vision(glow.size(), 152);
+    std::fill(vision.begin(), vision.end(), uint8_t(152));
     for (const Object& o : w.objects) {
       if (o.removed || !o.alive || o.side != int(side)) continue;
       int mask = rules_->type(o.type).vision_mask;
@@ -2233,10 +2247,16 @@ void GameSim::update_fog(World& w) {
     for (const auto& camera : w.script_cameras)
       if (camera.active && camera.side == int(side))
         stamp_sight(vision, mw, mh, inputs->mask(camera.mask), camera.x, camera.y, true);
+    // An OR reduction preserves the exact change flag while allowing the byte
+    // merge to vectorize without a conditional store for every map vertex.
+    uint8_t difference = 0;
     for (size_t i = 0; i < glow.size(); i++) {
-      uint8_t nv = uint8_t(std::max(std::min(int(l.v[i]), 32), std::max(0, int(glow[i]) - vision[i])));
-      if (nv != l.v[i]) { l.v[i] = nv; changed = true; }
+      const uint8_t lit = uint8_t(glow[i] > vision[i] ? glow[i] - vision[i] : 0);
+      const uint8_t nv = std::max(std::min(l.v[i], uint8_t(32)), lit);
+      difference |= uint8_t(nv ^ l.v[i]);
+      l.v[i] = nv;
     }
+    changed |= difference != 0;
   }
   if (!w.visibility_brightness) changed = true;
   w.visibility_brightness = true;
